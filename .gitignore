@@ -1,0 +1,7 @@
+# ADD: Build outputs and dependencies
+node_modules
+dist
+dist-ssr
+*.local
+.wrangler
+.dev.vars
