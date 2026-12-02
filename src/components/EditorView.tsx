@@ -36,7 +36,12 @@ import {
 import { BatchApplyOptions, applyThemeToProjectElements } from '../data/themes';
 import { ServiceLogoItem, serviceLogoToDataUrl } from '../data/serviceLogos';
 import { createId } from '../utils/id';
-import { getProjectBounds, downloadProjectSvg } from '../utils/exportSvg';
+// EDIT: Import selection PNG export helper
+import {
+  downloadProjectSvg,
+  downloadSelectionAsPng,
+  getProjectBounds,
+} from '../utils/exportSvg';
 import {
   exportProjectJson,
   parseImportedProjectsJson,
@@ -133,6 +138,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     };
   }, []);
 
+  // EDIT: Returns created node ID so double-click text placement can immediately start editing
   const addShapeNode = useCallback(
     (
       kind: NodeKind,
@@ -140,7 +146,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       x?: number,
       y?: number,
       customText?: string
-    ) => {
+    ): string => {
       const curr = projectRef.current;
       const center = getViewportCenter();
       const width = kind === 'text' ? 168 : shape === 'circle' ? 104 : 160;
@@ -159,7 +165,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
         text:
           customText ??
           (kind === 'text'
-            ? 'テキスト'
+            ? ''
             : shape === 'diamond'
             ? '条件分岐'
             : '処理ステップ'),
@@ -183,7 +189,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       setSelectedNodeIds([node.id]);
       setSelectedEdgeId(null);
       setInspectorTab('element');
-      setToolMode('select');
+      return node.id;
     },
     [commitProject, getViewportCenter]
   );
@@ -285,26 +291,47 @@ export const EditorView: React.FC<EditorViewProps> = ({
     [commitProject, getViewportCenter, showStatus]
   );
 
-  const deleteSelection = useCallback(() => {
-    const curr = projectRef.current;
-    if (selectedNodeIds.length > 0) {
-      const removed = new Set(selectedNodeIds);
-      commitProject({
-        ...curr,
-        nodes: curr.nodes.filter((n) => !removed.has(n.id)),
-        edges: curr.edges.filter(
-          (e) => !removed.has(e.fromNodeId) && !removed.has(e.toNodeId)
-        ),
-      });
-      setSelectedNodeIds([]);
-    } else if (selectedEdgeId) {
-      commitProject({
-        ...curr,
-        edges: curr.edges.filter((e) => e.id !== selectedEdgeId),
-      });
-      setSelectedEdgeId(null);
-    }
-  }, [commitProject, selectedEdgeId, selectedNodeIds]);
+  // EDIT: Supports deleting current selection or explicit context-menu target IDs
+  const deleteSelection = useCallback(
+    (overrideNodeIds?: string[], overrideEdgeId?: string | null) => {
+      const curr = projectRef.current;
+      const targetNodeIds = overrideNodeIds ?? selectedNodeIds;
+      const targetEdgeId =
+        overrideEdgeId !== undefined ? overrideEdgeId : selectedEdgeId;
+
+      if (targetNodeIds.length > 0) {
+        const removed = new Set(targetNodeIds);
+        commitProject({
+          ...curr,
+          nodes: curr.nodes.filter((n) => !removed.has(n.id)),
+          edges: curr.edges.filter(
+            (e) => !removed.has(e.fromNodeId) && !removed.has(e.toNodeId)
+          ),
+        });
+        setSelectedNodeIds([]);
+      } else if (targetEdgeId) {
+        commitProject({
+          ...curr,
+          edges: curr.edges.filter((e) => e.id !== targetEdgeId),
+        });
+        setSelectedEdgeId(null);
+      }
+    },
+    [commitProject, selectedEdgeId, selectedNodeIds]
+  );
+
+  // ADD: Copies specified nodes to internal clipboard
+  const copyNodes = useCallback(
+    (nodeIds: string[]) => {
+      if (nodeIds.length === 0) return;
+      const idSet = new Set(nodeIds);
+      setClipboardNodes(
+        projectRef.current.nodes.filter((n) => idSet.has(n.id))
+      );
+      showStatus(`${nodeIds.length}個の要素をコピーしました`);
+    },
+    [showStatus]
+  );
 
   const duplicateNodes = useCallback(
     (nodeIds: string[]) => {
@@ -369,13 +396,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
-        if (selectedNodeIds.length > 0) {
-          const idSet = new Set(selectedNodeIds);
-          setClipboardNodes(
-            projectRef.current.nodes.filter((n) => idSet.has(n.id))
-          );
-          showStatus(`${selectedNodeIds.length}個の要素をコピーしました`);
-        }
+        copyNodes(selectedNodeIds);
         return;
       }
 
@@ -402,6 +423,42 @@ export const EditorView: React.FC<EditorViewProps> = ({
       if (e.key.toLowerCase() === 'h') setToolMode('pan');
       if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey) {
         setToolMode('connect');
+      }
+
+      // ADD: Number keys 1-9 switch tools in exact left-toolbar order
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        switch (e.key) {
+          case '1':
+            setToolMode('select');
+            break;
+          case '2':
+            setToolMode('pan');
+            break;
+          case '3':
+            setToolMode('connect');
+            break;
+          case '4':
+            setToolMode({ kind: 'shape', shape: 'rect' });
+            break;
+          case '5':
+            setToolMode({ kind: 'shape', shape: 'rounded' });
+            break;
+          case '6':
+            setToolMode({ kind: 'shape', shape: 'diamond' });
+            break;
+          case '7':
+            setToolMode({ kind: 'shape', shape: 'circle' });
+            break;
+          case '8':
+            setToolMode({ kind: 'text', shape: 'rect' });
+            break;
+          case '9':
+            setIsLogoPanelOpen((o) => !o);
+            break;
+          case 'Escape':
+            setToolMode('select');
+            break;
+        }
       }
     };
 
@@ -464,6 +521,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   }, [
     clipboardNodes,
     commitProject,
+    copyNodes,
     deleteSelection,
     duplicateNodes,
     handleRedo,
@@ -724,7 +782,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
       {/* ADD: Main workspace area */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* ADD: Slim left shape & tool strip */}
+        {/* EDIT: Slim left shape & tool strip with 1-9 number key shortcuts */}
         <nav
           aria-label="描画ツール"
           className="z-20 flex w-12 shrink-0 flex-col items-center gap-1 border-r border-[var(--border-hairline)] bg-[var(--bg-card)] py-2"
@@ -732,38 +790,47 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <button
             type="button"
             onClick={() => setToolMode('select')}
-            title="選択ツール (V)"
-            className={`flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+            title="選択ツール (1 / V)"
+            className={`relative flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
               toolMode === 'select'
                 ? 'bg-[var(--accent)] text-white'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-raised)]'
             }`}
           >
             <MousePointer2 size={17} strokeWidth={1.5} />
+            <span className="font-mono-meta pointer-events-none absolute right-1 bottom-0.5 text-[9px] opacity-65">
+              1
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setToolMode('pan')}
-            title="キャンバス移動 (H / Space)"
-            className={`flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+            title="キャンバス移動 (2 / H / Space)"
+            className={`relative flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
               toolMode === 'pan'
                 ? 'bg-[var(--accent)] text-white'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-raised)]'
             }`}
           >
             <Hand size={17} strokeWidth={1.5} />
+            <span className="font-mono-meta pointer-events-none absolute right-1 bottom-0.5 text-[9px] opacity-65">
+              2
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setToolMode('connect')}
-            title="矢印接続モード (C)"
-            className={`flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+            title="矢印接続モード (3 / C)"
+            className={`relative flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
               toolMode === 'connect'
                 ? 'bg-[var(--accent)] text-white'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-raised)]'
             }`}
           >
             <ArrowUpRight size={17} strokeWidth={1.5} />
+            <span className="font-mono-meta pointer-events-none absolute right-1 bottom-0.5 text-[9px] opacity-65">
+              3
+            </span>
           </button>
 
           <div className="my-1.5 h-px w-6 bg-[var(--border-hairline)]" />
@@ -771,68 +838,96 @@ export const EditorView: React.FC<EditorViewProps> = ({
           {(
             [
               {
-                label: '四角形を追加',
+                num: '4',
+                label: '四角形',
                 kind: 'shape' as const,
                 shape: 'rect' as const,
                 icon: <Square size={17} strokeWidth={1.5} />,
               },
               {
-                label: '角丸四角形を追加',
+                num: '5',
+                label: '角丸四角形',
                 kind: 'shape' as const,
                 shape: 'rounded' as const,
                 icon: <RectangleHorizontal size={17} strokeWidth={1.5} />,
               },
               {
-                label: 'ひし形(条件分岐)を追加',
+                num: '6',
+                label: 'ひし形(条件分岐)',
                 kind: 'shape' as const,
                 shape: 'diamond' as const,
                 icon: <Diamond size={17} strokeWidth={1.5} />,
               },
               {
-                label: '円を追加',
+                num: '7',
+                label: '円',
                 kind: 'shape' as const,
                 shape: 'circle' as const,
                 icon: <Circle size={17} strokeWidth={1.5} />,
               },
               {
-                label: 'テキストブロックを追加',
+                num: '8',
+                label: 'テキストブロック',
                 kind: 'text' as const,
                 shape: 'rect' as const,
                 icon: <Type size={17} strokeWidth={1.5} />,
               },
             ] as const
-          ).map((item) => (
-            <button
-              key={`${item.kind}-${item.shape}`}
-              type="button"
-              draggable
-              onDragStart={(e) => {
-                e.dataTransfer.setData(
-                  'application/x-mizu-shape',
-                  JSON.stringify({ kind: item.kind, shape: item.shape })
-                );
-              }}
-              onClick={() => addShapeNode(item.kind, item.shape)}
-              title={`${item.label} (クリックまたはドラッグ)`}
-              className="flex h-9 w-9 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)]"
-            >
-              {item.icon}
-            </button>
-          ))}
+          ).map((item) => {
+            const isActive =
+              typeof toolMode === 'object' &&
+              toolMode.kind === item.kind &&
+              toolMode.shape === item.shape;
+            return (
+              <button
+                key={`${item.kind}-${item.shape}`}
+                type="button"
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(
+                    'application/x-mizu-shape',
+                    JSON.stringify({ kind: item.kind, shape: item.shape })
+                  );
+                }}
+                onClick={() => {
+                  if (isActive) {
+                    addShapeNode(item.kind, item.shape);
+                    setToolMode('select');
+                  } else {
+                    setToolMode({ kind: item.kind, shape: item.shape });
+                  }
+                }}
+                title={`${item.label} (${item.num}) ・ クリックで配置モード / ドラッグで直接配置`}
+                className={`relative flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+                  isActive
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {item.icon}
+                <span className="font-mono-meta pointer-events-none absolute right-1 bottom-0.5 text-[9px] opacity-65">
+                  {item.num}
+                </span>
+              </button>
+            );
+          })}
 
           <div className="my-1.5 h-px w-6 bg-[var(--border-hairline)]" />
 
           <button
             type="button"
             onClick={() => setIsLogoPanelOpen((o) => !o)}
-            title="ロゴ・画像インポートウィンドウを開閉"
-            className={`flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+            title="ロゴ・画像インポートウィンドウを開閉 (9)"
+            className={`relative flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
               isLogoPanelOpen
                 ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-raised)]'
             }`}
           >
             <ImagePlus size={17} strokeWidth={1.5} />
+            <span className="font-mono-meta pointer-events-none absolute right-1 bottom-0.5 text-[9px] opacity-65">
+              9
+            </span>
           </button>
         </nav>
 
@@ -893,9 +988,19 @@ export const EditorView: React.FC<EditorViewProps> = ({
             }}
             onDropLogo={(logo, x, y) => insertServiceLogo(logo, x, y)}
             onDropFiles={(files, x, y) => void importImageFiles(files, x, y)}
-            onDropQuickShape={(kind, shape, x, y) =>
+            onPlaceShapeAt={(kind, shape, x, y) =>
               addShapeNode(kind, shape, x, y)
             }
+            onFinishPlaceTool={() => setToolMode('select')}
+            onCopyNodes={copyNodes}
+            onDuplicateNodes={duplicateNodes}
+            onDeleteSelection={deleteSelection}
+            onExportSelectionPng={(nodeIds) => {
+              void downloadSelectionAsPng(projectRef.current, nodeIds)
+                .then(() => showStatus('選択したブロックをPNG書き出ししました'))
+                .catch(() => showStatus('PNG書き出しに失敗しました'));
+            }}
+            onOpenLogoPanel={() => setIsLogoPanelOpen(true)}
           />
 
           {/* ADD: Collapsible Quick Service Logo & PNG/SVG import overlay */}
@@ -924,13 +1029,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
             />
           </div>
 
-          {/* ADD: Quiet bottom-center status/backup reminder pill */}
+          {/* EDIT: Quiet bottom-center status/shortcut/backup reminder pill */}
           <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 hidden -translate-x-1/2 xl:flex items-center gap-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-card)]/90 px-3 py-1.5 text-[11px] text-[var(--text-muted)] shadow-[var(--shadow-sm)]">
             {statusMessage ? (
               <span className="font-medium text-[var(--accent)]">{statusMessage}</span>
             ) : (
               <span>
-                ブラウザ自動保存中 (消えて困る場合は右上の「JSON保存」で保管) ・ © 2026 SuitoShizuku
+                ホイール: ズーム ・ ドラッグ: 移動 ・ Shift+ドラッグ: 範囲選択 ・ 右クリック: メニュー ・ © 2026 SuitoShizuku
               </span>
             )}
           </div>
@@ -998,7 +1103,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 });
               }}
               onDuplicateNodes={duplicateNodes}
-              onDeleteSelection={deleteSelection}
+              // EDIT: Wrap deleteSelection so click MouseEvent is not passed as overrideNodeIds
+              onDeleteSelection={() => deleteSelection()}
               onUpdateEdge={(edgeId, updater, recordHistory = true) => {
                 commitProject(
                   {

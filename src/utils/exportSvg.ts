@@ -1,6 +1,7 @@
 // ADD: Standalone SVG preview and export renderer for FlowProject
 
-import { FlowNode, FlowProject } from '../types/project';
+// EDIT: Import FlowEdge for subset PNG/SVG export
+import { FlowEdge, FlowNode, FlowProject } from '../types/project';
 import {
   computeEdgePath,
   getDashArray,
@@ -48,15 +49,39 @@ function escapeXml(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-// ADD: Generates a clean standalone SVG string of the entire flowchart project
-export function projectToSvgString(project: FlowProject): string {
-  const bounds = getProjectBounds(project.nodes, 40);
-  const nodeMap = new Map(project.nodes.map((n) => [n.id, n]));
+// EDIT: Converts utf8 SVG data URIs to base64 so nested logos rasterize reliably onto HTMLCanvasElement
+function normalizeImageHref(href: string): string {
+  const utf8Prefix = 'data:image/svg+xml;utf8,';
+  if (href.startsWith(utf8Prefix)) {
+    try {
+      const decoded = decodeURIComponent(href.slice(utf8Prefix.length));
+      const bytes = new TextEncoder().encode(decoded);
+      let binary = '';
+      for (const b of bytes) {
+        binary += String.fromCharCode(b);
+      }
+      return `data:image/svg+xml;base64,${btoa(binary)}`;
+    } catch {
+      return href;
+    }
+  }
+  return href;
+}
+
+// EDIT: Shared SVG builder for full projects or selected node subsets
+function buildSvgString(
+  nodes: FlowNode[],
+  edges: FlowEdge[],
+  canvasBackground: string,
+  padding = 40
+): { svg: string; width: number; height: number } {
+  const bounds = getProjectBounds(nodes, padding);
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
 
   const markerDefs: string[] = [];
   const edgesMarkup: string[] = [];
 
-  project.edges.forEach((edge) => {
+  edges.forEach((edge) => {
     const endpoints = getEdgeEndpoints(edge, nodeMap);
     if (!endpoints) return;
     const computed = computeEdgePath(
@@ -118,7 +143,7 @@ export function projectToSvgString(project: FlowProject): string {
     }
   });
 
-  const sortedNodes = [...project.nodes].sort((a, b) => a.zIndex - b.zIndex);
+  const sortedNodes = [...nodes].sort((a, b) => a.zIndex - b.zIndex);
   const nodesMarkup = sortedNodes.map((node) => {
     const geom = getNodeShapeSvgPath(
       node.shape,
@@ -152,7 +177,8 @@ export function projectToSvgString(project: FlowProject): string {
       );
       const imgX = (node.width - imgSize) / 2;
       const imgY = hasCaption ? 12 : (node.height - imgSize) / 2;
-      inner += `<image href="${escapeXml(node.imageData)}" x="${imgX}" y="${imgY}" width="${Math.max(20, imgSize)}" height="${Math.max(20, imgSize)}" preserveAspectRatio="xMidYMid meet"/>`;
+      const safeHref = normalizeImageHref(node.imageData);
+      inner += `<image href="${escapeXml(safeHref)}" x="${imgX}" y="${imgY}" width="${Math.max(20, imgSize)}" height="${Math.max(20, imgSize)}" preserveAspectRatio="xMidYMid meet"/>`;
       if (hasCaption) {
         inner += `<text x="${node.width / 2}" y="${node.height - 12}" text-anchor="middle" fill="${escapeXml(node.style.textColor)}" font-size="${node.style.fontSize}" font-family="${escapeXml(node.style.fontFamily)}">${escapeXml(node.text)}</text>`;
       }
@@ -172,12 +198,24 @@ export function projectToSvgString(project: FlowProject): string {
     return `<g transform="translate(${node.x}, ${node.y})">${shapeEl}${inner}</g>`;
   });
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}" width="${bounds.width}" height="${bounds.height}">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}" width="${bounds.width}" height="${bounds.height}">
   <defs>${markerDefs.join('')}</defs>
-  <rect x="${bounds.minX}" y="${bounds.minY}" width="${bounds.width}" height="${bounds.height}" fill="${escapeXml(project.theme.canvasBackground)}"/>
+  <rect x="${bounds.minX}" y="${bounds.minY}" width="${bounds.width}" height="${bounds.height}" fill="${escapeXml(canvasBackground)}"/>
   ${edgesMarkup.join('\n  ')}
   ${nodesMarkup.join('\n  ')}
 </svg>`;
+
+  return { svg, width: bounds.width, height: bounds.height };
+}
+
+// ADD: Generates a clean standalone SVG string of the entire flowchart project
+export function projectToSvgString(project: FlowProject): string {
+  return buildSvgString(
+    project.nodes,
+    project.edges,
+    project.theme.canvasBackground,
+    40
+  ).svg;
 }
 
 export function downloadProjectSvg(project: FlowProject): void {
@@ -191,4 +229,64 @@ export function downloadProjectSvg(project: FlowProject): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+// ADD: Exports only the selected nodes (and connecting edges between them) as a 2x crisp PNG image
+export async function downloadSelectionAsPng(
+  project: FlowProject,
+  selectedNodeIds: string[]
+): Promise<void> {
+  const idSet = new Set(selectedNodeIds);
+  const selectedNodes = project.nodes.filter((n) => idSet.has(n.id));
+  if (selectedNodes.length === 0) return;
+
+  const internalEdges = project.edges.filter(
+    (e) => idSet.has(e.fromNodeId) && idSet.has(e.toNodeId)
+  );
+  const { svg, width, height } = buildSvgString(
+    selectedNodes,
+    internalEdges,
+    project.theme.canvasBackground,
+    24
+  );
+
+  const scale = 2;
+  const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+  const svgUrl = URL.createObjectURL(svgBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('PNGへの変換に失敗しました'));
+      image.src = svgUrl;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(width * scale);
+    canvas.height = Math.ceil(height * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvasコンテキストを取得できませんでした');
+
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('PNGデータの生成に失敗しました'));
+      }, 'image/png');
+    });
+
+    const pngUrl = URL.createObjectURL(pngBlob);
+    const a = document.createElement('a');
+    a.href = pngUrl;
+    a.download = `${project.name.trim() || 'mizu-flow'}-selection.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(pngUrl);
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
 }

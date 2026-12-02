@@ -1,10 +1,24 @@
-// ADD: Interactive SVG + HTML flowchart canvas with pan/zoom, snap, resize, ports, and inline editing
+// EDIT: Interactive SVG + HTML flowchart canvas with wheel zoom, drag pan, double-click text placement, and right-click context menus
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Circle,
+  Copy,
+  CopyPlus,
+  Diamond,
+  Download,
+  ImagePlus,
+  Pencil,
+  RectangleHorizontal,
+  Square,
+  Trash2,
+  Type,
+} from 'lucide-react';
 import {
   FlowEdge,
   FlowNode,
   FlowProject,
+  NodeKind,
   NodeShape,
   PortSide,
   ViewportState,
@@ -18,9 +32,13 @@ import {
   getPortPoint,
   Point,
 } from '../utils/geometry';
-import { ServiceLogoItem } from '../data/serviceLogos';
+import { SERVICE_LOGOS, ServiceLogoItem } from '../data/serviceLogos';
 
-export type CanvasToolMode = 'select' | 'pan' | 'connect';
+export type CanvasToolMode =
+  | 'select'
+  | 'pan'
+  | 'connect'
+  | { kind: 'shape' | 'text'; shape: NodeShape };
 
 interface FlowCanvasProps {
   project: FlowProject;
@@ -48,23 +66,21 @@ interface FlowCanvasProps {
   onViewportChange: (viewport: ViewportState) => void;
   onDropLogo: (logo: ServiceLogoItem, x: number, y: number) => void;
   onDropFiles: (files: FileList, x: number, y: number) => void;
-  onDropQuickShape: (
-    kind: 'shape' | 'text',
+  onPlaceShapeAt: (
+    kind: NodeKind,
     shape: NodeShape,
     x: number,
     y: number
-  ) => void;
+  ) => string;
+  onFinishPlaceTool: () => void;
+  onCopyNodes: (nodeIds: string[]) => void;
+  onDuplicateNodes: (nodeIds: string[]) => void;
+  onDeleteSelection: (overrideNodeIds?: string[], overrideEdgeId?: string | null) => void;
+  onExportSelectionPng: (nodeIds: string[]) => void;
+  onOpenLogoPanel: () => void;
 }
 
-type ResizeHandle =
-  | 'nw'
-  | 'n'
-  | 'ne'
-  | 'e'
-  | 'se'
-  | 's'
-  | 'sw'
-  | 'w';
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 interface DragMoveState {
   type: 'move';
@@ -86,6 +102,8 @@ interface PanState {
   type: 'pan';
   startClient: Point;
   initialViewport: ViewportState;
+  moved: boolean;
+  clearOnClick: boolean;
 }
 
 interface MarqueeState {
@@ -117,6 +135,28 @@ type InteractionState =
   | MarqueeState
   | ConnectState
   | ReattachEdgeState
+  | null;
+
+type ContextMenuState =
+  | {
+      kind: 'canvas';
+      clientX: number;
+      clientY: number;
+      worldX: number;
+      worldY: number;
+    }
+  | {
+      kind: 'node';
+      clientX: number;
+      clientY: number;
+      targetNodeIds: string[];
+    }
+  | {
+      kind: 'edge';
+      clientX: number;
+      clientY: number;
+      edgeId: string;
+    }
   | null;
 
 const GRID_STEP = 16;
@@ -199,7 +239,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onViewportChange,
   onDropLogo,
   onDropFiles,
-  onDropQuickShape,
+  onPlaceShapeAt,
+  onFinishPlaceTool,
+  onCopyNodes,
+  onDuplicateNodes,
+  onDeleteSelection,
+  onExportSelectionPng,
+  onOpenLogoPanel,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [interaction, setInteraction] = useState<InteractionState>(null);
@@ -208,8 +254,12 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   const [editingEdgeId, setEditingEdgeId] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const [guides, setGuides] = useState<{ x?: number; y?: number }>({});
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
 
   const viewport = project.viewport;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+
   const nodeMap = useMemo(
     () => new Map(project.nodes.map((n) => [n.id, n])),
     [project.nodes]
@@ -218,18 +268,50 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   const clientToWorld = useCallback(
     (clientX: number, clientY: number): Point => {
       const rect = containerRef.current?.getBoundingClientRect();
+      const vp = viewportRef.current;
       if (!rect) return { x: clientX, y: clientY };
       return {
-        x: (clientX - rect.left - viewport.x) / viewport.zoom,
-        y: (clientY - rect.top - viewport.y) / viewport.zoom,
+        x: (clientX - rect.left - vp.x) / vp.zoom,
+        y: (clientY - rect.top - vp.y) / vp.zoom,
       };
     },
-    [viewport]
+    []
   );
 
-  // ADD: Space key pan shortcut
+  // EDIT: Non-passive wheel listener so mouse wheel scroll always zooms cleanly toward the pointer
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const vp = viewportRef.current;
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.1 : 0.9;
+      const nextZoom = Math.min(
+        2.5,
+        Math.max(0.25, Number((vp.zoom * factor).toFixed(2)))
+      );
+      const scale = nextZoom / vp.zoom;
+      onViewportChange({
+        zoom: nextZoom,
+        x: pointerX - (pointerX - vp.x) * scale,
+        y: pointerY - (pointerY - vp.y) * scale,
+      });
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [onViewportChange]);
+
+  // ADD: Space key pan shortcut and Escape key to dismiss context menu
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
       if (
         e.code === 'Space' &&
         !editingNodeId &&
@@ -285,6 +367,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       if (interaction.type === 'pan') {
         const dx = e.clientX - interaction.startClient.x;
         const dy = e.clientY - interaction.startClient.y;
+        if (Math.hypot(dx, dy) > 3) {
+          interaction.moved = true;
+        }
         onViewportChange({
           ...interaction.initialViewport,
           x: interaction.initialViewport.x + dx,
@@ -300,7 +385,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           interaction.moved = true;
         }
 
-        // ADD: Alignment guide snapping when moving a single node
         let guideX: number | undefined;
         let guideY: number | undefined;
         let adjDx = dx;
@@ -439,7 +523,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     const handlePointerUp = () => {
       setGuides({});
 
-      if (interaction.type === 'move' && interaction.moved) {
+      if (interaction.type === 'pan' && !interaction.moved && interaction.clearOnClick) {
+        onSelectNodes([]);
+        onSelectEdge(null);
+      } else if (interaction.type === 'move' && interaction.moved) {
         onUpdateNodes((nodes) => nodes, true);
       } else if (interaction.type === 'resize' && interaction.resized) {
         onUpdateNodes((nodes) => nodes, true);
@@ -460,6 +547,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             )
             .map((n) => n.id);
           onSelectNodes(hitIds);
+          onSelectEdge(null);
         }
       } else if (interaction.type === 'connect' && interaction.hoverTarget) {
         onCreateEdge(
@@ -504,35 +592,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     onViewportChange,
     onUpdateNodes,
     onSelectNodes,
+    onSelectEdge,
     onCreateEdge,
     onUpdateEdge,
   ]);
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const rect = containerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const pointerX = e.clientX - rect.left;
-      const pointerY = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      const nextZoom = Math.min(2.5, Math.max(0.25, Number((viewport.zoom * factor).toFixed(2))));
-      const scale = nextZoom / viewport.zoom;
-      onViewportChange({
-        zoom: nextZoom,
-        x: pointerX - (pointerX - viewport.x) * scale,
-        y: pointerY - (pointerY - viewport.y) * scale,
-      });
-    } else {
-      onViewportChange({
-        ...viewport,
-        x: viewport.x - e.deltaX,
-        y: viewport.y - e.deltaY,
-      });
-    }
-  };
-
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    setContextMenu(null);
     setEditingNodeId(null);
     setEditingEdgeId(null);
 
@@ -542,24 +608,87 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         type: 'pan',
         startClient: { x: e.clientX, y: e.clientY },
         initialViewport: { ...viewport },
+        moved: false,
+        clearOnClick: true,
       });
       return;
     }
 
     if (e.button !== 0) return;
 
-    onSelectNodes([]);
-    onSelectEdge(null);
-    const worldPt = clientToWorld(e.clientX, e.clientY);
+    // EDIT: If a shape/text placement tool is active from toolbar or number keys, place at click position
+    if (typeof toolMode === 'object') {
+      const worldPt = clientToWorld(e.clientX, e.clientY);
+      const w = toolMode.kind === 'text' ? 168 : toolMode.shape === 'circle' ? 104 : 160;
+      const h = toolMode.kind === 'text' ? 56 : toolMode.shape === 'circle' ? 104 : 84;
+      const newId = onPlaceShapeAt(
+        toolMode.kind,
+        toolMode.shape,
+        snapValue(worldPt.x - w / 2, snapToGrid),
+        snapValue(worldPt.y - h / 2, snapToGrid)
+      );
+      if (toolMode.kind === 'text') {
+        setEditingNodeId(newId);
+      }
+      if (!e.shiftKey) {
+        onFinishPlaceTool();
+      }
+      return;
+    }
+
+    // EDIT: Shift + left-drag on empty canvas performs marquee multi-selection; plain drag pans canvas, single click deselects
+    if (e.shiftKey) {
+      const worldPt = clientToWorld(e.clientX, e.clientY);
+      setInteraction({
+        type: 'marquee',
+        startWorld: worldPt,
+        currentWorld: worldPt,
+      });
+      return;
+    }
+
     setInteraction({
-      type: 'marquee',
-      startWorld: worldPt,
-      currentWorld: worldPt,
+      type: 'pan',
+      startClient: { x: e.clientX, y: e.clientY },
+      initialViewport: { ...viewport },
+      moved: false,
+      clearOnClick: true,
+    });
+  };
+
+  // EDIT: Double-click on empty canvas places a text block and opens inline editing immediately
+  const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (toolMode === 'pan' || spacePressed) return;
+    const worldPt = clientToWorld(e.clientX, e.clientY);
+    const w = 168;
+    const h = 56;
+    const newId = onPlaceShapeAt(
+      'text',
+      'rect',
+      snapValue(worldPt.x - w / 2, snapToGrid),
+      snapValue(worldPt.y - h / 2, snapToGrid)
+    );
+    setEditingNodeId(newId);
+  };
+
+  // EDIT: Right-click on empty canvas opens object insertion dropdown menu
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setEditingNodeId(null);
+    setEditingEdgeId(null);
+    const worldPt = clientToWorld(e.clientX, e.clientY);
+    setContextMenu({
+      kind: 'canvas',
+      clientX: e.clientX,
+      clientY: e.clientY,
+      worldX: worldPt.x,
+      worldY: worldPt.y,
     });
   };
 
   const handleNodePointerDown = (e: React.PointerEvent, node: FlowNode) => {
     e.stopPropagation();
+    setContextMenu(null);
     if (editingNodeId === node.id) return;
     setEditingNodeId(null);
     setEditingEdgeId(null);
@@ -569,9 +698,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         type: 'pan',
         startClient: { x: e.clientX, y: e.clientY },
         initialViewport: { ...viewport },
+        moved: false,
+        clearOnClick: false,
       });
       return;
     }
+
+    if (e.button !== 0) return;
 
     if (toolMode === 'connect') {
       const worldPt = clientToWorld(e.clientX, e.clientY);
@@ -617,12 +750,38 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     });
   };
 
+  // EDIT: Right-click on node opens copy/duplicate/delete/PNG-export dropdown menu
+  const handleNodeContextMenu = (e: React.MouseEvent, node: FlowNode) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setEditingNodeId(null);
+    setEditingEdgeId(null);
+
+    const targetIds = selectedNodeIds.includes(node.id)
+      ? selectedNodeIds
+      : [node.id];
+
+    if (!selectedNodeIds.includes(node.id)) {
+      onSelectEdge(null);
+      onSelectNodes(targetIds);
+    }
+
+    setContextMenu({
+      kind: 'node',
+      clientX: e.clientX,
+      clientY: e.clientY,
+      targetNodeIds: targetIds,
+    });
+  };
+
   const handlePortPointerDown = (
     e: React.PointerEvent,
     nodeId: string,
     port: PortSide
   ) => {
     e.stopPropagation();
+    if (e.button !== 0) return;
+    setContextMenu(null);
     setEditingNodeId(null);
     setEditingEdgeId(null);
     const node = nodeMap.get(nodeId);
@@ -642,6 +801,8 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     handle: ResizeHandle
   ) => {
     e.stopPropagation();
+    if (e.button !== 0) return;
+    setContextMenu(null);
     setInteraction({
       type: 'resize',
       nodeId: node.id,
@@ -665,7 +826,11 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     if (logoJson) {
       try {
         const logo = JSON.parse(logoJson) as ServiceLogoItem;
-        onDropLogo(logo, snapValue(worldPt.x - 72, snapToGrid), snapValue(worldPt.y - 56, snapToGrid));
+        onDropLogo(
+          logo,
+          snapValue(worldPt.x - 72, snapToGrid),
+          snapValue(worldPt.y - 56, snapToGrid)
+        );
         return;
       } catch {
         // ADD: Ignore malformed drag payload
@@ -676,10 +841,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     if (shapeJson) {
       try {
         const parsed = JSON.parse(shapeJson) as {
-          kind: 'shape' | 'text';
+          kind: NodeKind;
           shape: NodeShape;
         };
-        onDropQuickShape(
+        onPlaceShapeAt(
           parsed.kind,
           parsed.shape,
           snapValue(worldPt.x - 80, snapToGrid),
@@ -715,18 +880,37 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   const gridOffsetX = ((viewport.x % gridSize) + gridSize) % gridSize;
   const gridOffsetY = ((viewport.y % gridSize) + gridSize) % gridSize;
 
+  const isPlacing = typeof toolMode === 'object';
   const cursorClass =
     interaction?.type === 'pan' || spacePressed || toolMode === 'pan'
       ? 'cursor-grab active:cursor-grabbing'
-      : toolMode === 'connect'
+      : toolMode === 'connect' || isPlacing
       ? 'cursor-crosshair'
       : 'cursor-default';
+
+  const quickMenuLogos = useMemo(
+    () =>
+      SERVICE_LOGOS.filter((l) =>
+        ['discord', 'cloudflare', 'gmail'].includes(l.id)
+      ),
+    []
+  );
+
+  const clampMenuPos = (cx: number, cy: number, width = 224, height = 320) => {
+    const maxX = Math.max(12, window.innerWidth - width - 12);
+    const maxY = Math.max(12, window.innerHeight - height - 12);
+    return {
+      left: Math.min(cx, maxX),
+      top: Math.min(cy, maxY),
+    };
+  };
 
   return (
     <div
       ref={containerRef}
-      onWheel={handleWheel}
       onPointerDown={handleCanvasPointerDown}
+      onDoubleClick={handleCanvasDoubleClick}
+      onContextMenu={handleCanvasContextMenu}
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
       className={`relative h-full w-full overflow-hidden select-none ${cursorClass}`}
@@ -795,16 +979,27 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
               interaction?.type === 'connect' ||
               interaction?.type === 'reattach');
 
+          const nodeCursor =
+            editingNodeId === node.id
+              ? 'cursor-text'
+              : toolMode === 'connect'
+              ? 'cursor-crosshair'
+              : interaction?.type === 'move' && isSelected
+              ? 'cursor-grabbing'
+              : 'cursor-grab';
+
           return (
             <div
               key={node.id}
               onPointerDown={(e) => handleNodePointerDown(e, node)}
+              onContextMenu={(e) => handleNodeContextMenu(e, node)}
               onPointerEnter={() => setHoveredNodeId(node.id)}
               onPointerLeave={() =>
                 setHoveredNodeId((prev) => (prev === node.id ? null : prev))
               }
               onDoubleClick={(e) => {
                 e.stopPropagation();
+                setContextMenu(null);
                 setEditingNodeId(node.id);
                 onSelectNodes([node.id]);
               }}
@@ -815,7 +1010,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 height: node.height,
                 zIndex: node.zIndex,
               }}
-              className="group absolute"
+              className={`group absolute ${nodeCursor}`}
             >
               <NodeShapeSvg node={node} />
 
@@ -826,7 +1021,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                     <img
                       src={node.imageData}
                       alt={node.text || '画像'}
-                      className="min-h-0 w-full flex-1 object-contain pointer-events-none"
+                      className="pointer-events-none min-h-0 w-full flex-1 object-contain"
                       draggable={false}
                     />
                   ) : (
@@ -858,7 +1053,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                           onUpdateNodes((nodes) => nodes, true);
                         }
                       }}
-                      className="mt-1 w-full rounded bg-white/90 px-1 py-0.5 text-center outline-none ring-1 ring-[#0369a1]"
+                      className="mt-1 w-full cursor-text rounded bg-white/90 px-1 py-0.5 text-center outline-none ring-1 ring-[#0369a1]"
                       style={{
                         fontSize: node.style.fontSize,
                         fontFamily: node.style.fontFamily,
@@ -909,7 +1104,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                           setEditingNodeId(null);
                         }
                       }}
-                      className="h-full w-full resize-none bg-transparent text-center leading-snug outline-none"
+                      className="h-full w-full cursor-text resize-none bg-transparent text-center leading-snug outline-none"
                       style={{
                         fontSize: node.style.fontSize,
                         fontFamily: node.style.fontFamily,
@@ -967,7 +1162,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                       title="ドラッグして矢印を接続"
                       onPointerDown={(e) => handlePortPointerDown(e, node.id, side)}
                       style={posStyle}
-                      className={`absolute z-30 h-2.5 w-2.5 rounded-full border transition-transform ${
+                      className={`absolute z-30 h-2.5 w-2.5 cursor-crosshair rounded-full border transition-transform ${
                         isSnapPort
                           ? 'scale-125 border-white bg-[#0284c7]'
                           : 'border-[#0369a1] bg-white hover:scale-125 hover:bg-[#0369a1]'
@@ -1101,7 +1296,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
             return (
               <g key={edge.id}>
-                {/* ADD: Invisible hit path for easy edge selection */}
                 <path
                   d={computed.d}
                   fill="none"
@@ -1110,15 +1304,29 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   className="pointer-events-auto cursor-pointer"
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    setContextMenu(null);
                     onSelectNodes([]);
                     onSelectEdge(edge.id);
                     setEditingNodeId(null);
                   }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
+                    setContextMenu(null);
                     onSelectNodes([]);
                     onSelectEdge(edge.id);
                     setEditingEdgeId(edge.id);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectNodes([]);
+                    onSelectEdge(edge.id);
+                    setContextMenu({
+                      kind: 'edge',
+                      clientX: e.clientX,
+                      clientY: e.clientY,
+                      edgeId: edge.id,
+                    });
                   }}
                 />
                 <path
@@ -1148,7 +1356,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             );
           })}
 
-          {/* ADD: Live preview line while connecting or reattaching */}
           {interaction?.type === 'connect' &&
             (() => {
               const fromNode = nodeMap.get(interaction.fromNodeId);
@@ -1238,12 +1445,26 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
               }}
               onPointerDown={(e) => {
                 e.stopPropagation();
+                setContextMenu(null);
                 onSelectNodes([]);
                 onSelectEdge(edge.id);
               }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
+                setContextMenu(null);
                 setEditingEdgeId(edge.id);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onSelectNodes([]);
+                onSelectEdge(edge.id);
+                setContextMenu({
+                  kind: 'edge',
+                  clientX: e.clientX,
+                  clientY: e.clientY,
+                  edgeId: edge.id,
+                });
               }}
               className="absolute"
             >
@@ -1270,7 +1491,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                     }
                   }}
                   placeholder="ラベル"
-                  className="min-w-[72px] rounded px-2 py-0.5 text-center outline-none ring-1 ring-[#0369a1]"
+                  className="min-w-[72px] cursor-text rounded px-2 py-0.5 text-center outline-none ring-1 ring-[#0369a1]"
                   style={{
                     backgroundColor: edge.style.labelBackgroundColor,
                     color: edge.style.textColor,
@@ -1377,7 +1598,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           </>
         )}
 
-        {/* ADD: Marquee selection box */}
+        {/* ADD: Marquee selection box (Shift + Drag) */}
         {interaction?.type === 'marquee' && (
           <div
             className="pointer-events-none absolute border border-[#0369a1] bg-[#0369a1]/10"
@@ -1391,6 +1612,238 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           />
         )}
       </div>
+
+      {/* EDIT: Right-click dropdown context menus */}
+      {contextMenu && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{
+            position: 'fixed',
+            ...clampMenuPos(
+              contextMenu.clientX,
+              contextMenu.clientY,
+              224,
+              contextMenu.kind === 'canvas' ? 356 : 188
+            ),
+            zIndex: 1000,
+          }}
+          className="w-[224px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-card)] p-1.5 shadow-[var(--shadow-float)] animate-enter"
+        >
+          {contextMenu.kind === 'canvas' && (
+            <div className="flex flex-col gap-0.5">
+              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                ここにオブジェクトを配置
+              </div>
+              {(
+                [
+                  {
+                    label: 'テキストブロック',
+                    kind: 'text' as const,
+                    shape: 'rect' as const,
+                    icon: <Type size={15} strokeWidth={1.5} />,
+                  },
+                  {
+                    label: '四角形',
+                    kind: 'shape' as const,
+                    shape: 'rect' as const,
+                    icon: <Square size={15} strokeWidth={1.5} />,
+                  },
+                  {
+                    label: '角丸四角形',
+                    kind: 'shape' as const,
+                    shape: 'rounded' as const,
+                    icon: <RectangleHorizontal size={15} strokeWidth={1.5} />,
+                  },
+                  {
+                    label: 'ひし形 (条件分岐)',
+                    kind: 'shape' as const,
+                    shape: 'diamond' as const,
+                    icon: <Diamond size={15} strokeWidth={1.5} />,
+                  },
+                  {
+                    label: '円',
+                    kind: 'shape' as const,
+                    shape: 'circle' as const,
+                    icon: <Circle size={15} strokeWidth={1.5} />,
+                  },
+                  {
+                    label: 'ピル (開始・終了)',
+                    kind: 'shape' as const,
+                    shape: 'pill' as const,
+                    icon: <RectangleHorizontal size={15} strokeWidth={1.5} />,
+                  },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={`${item.kind}-${item.shape}`}
+                  type="button"
+                  onClick={() => {
+                    const w = item.kind === 'text' ? 168 : item.shape === 'circle' ? 104 : 160;
+                    const h = item.kind === 'text' ? 56 : item.shape === 'circle' ? 104 : 84;
+                    const newId = onPlaceShapeAt(
+                      item.kind,
+                      item.shape,
+                      snapValue(contextMenu.worldX - w / 2, snapToGrid),
+                      snapValue(contextMenu.worldY - h / 2, snapToGrid)
+                    );
+                    setContextMenu(null);
+                    if (item.kind === 'text') {
+                      setEditingNodeId(newId);
+                    }
+                  }}
+                  className="flex h-8 w-full items-center gap-2.5 rounded-[6px] px-2 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-raised)]"
+                >
+                  <span className="text-[var(--text-secondary)]">{item.icon}</span>
+                  <span>{item.label}</span>
+                </button>
+              ))}
+
+              <div className="my-1 h-px bg-[var(--border-hairline)]" />
+
+              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                サービスロゴを配置
+              </div>
+              <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+                {quickMenuLogos.map((logo) => (
+                  <button
+                    key={logo.id}
+                    type="button"
+                    onClick={() => {
+                      onDropLogo(
+                        logo,
+                        snapValue(contextMenu.worldX - 72, snapToGrid),
+                        snapValue(contextMenu.worldY - 56, snapToGrid)
+                      );
+                      setContextMenu(null);
+                    }}
+                    className="flex flex-col items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-page)] py-1.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                  >
+                    <svg viewBox="0 0 24 24" className="h-4 w-4">
+                      <g dangerouslySetInnerHTML={{ __html: logo.svgBody }} />
+                    </svg>
+                    <span className="max-w-full truncate px-1">{logo.name}</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenLogoPanel();
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-[6px] px-2 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-raised)] hover:text-[var(--text-primary)]"
+              >
+                <ImagePlus size={15} strokeWidth={1.5} />
+                <span>ロゴ・画像一覧を開く</span>
+              </button>
+            </div>
+          )}
+
+          {contextMenu.kind === 'node' && (
+            <div className="flex flex-col gap-0.5">
+              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                {contextMenu.targetNodeIds.length > 1
+                  ? `${contextMenu.targetNodeIds.length}個のブロック`
+                  : 'ブロック操作'}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onCopyNodes(contextMenu.targetNodeIds);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center justify-between rounded-[6px] px-2 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-raised)]"
+              >
+                <span className="flex items-center gap-2">
+                  <Copy size={14} strokeWidth={1.5} className="text-[var(--text-secondary)]" />
+                  <span>コピー</span>
+                </span>
+                <span className="font-mono-meta text-[10px] text-[var(--text-muted)]">
+                  Ctrl+C
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDuplicateNodes(contextMenu.targetNodeIds);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center justify-between rounded-[6px] px-2 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-raised)]"
+              >
+                <span className="flex items-center gap-2">
+                  <CopyPlus size={14} strokeWidth={1.5} className="text-[var(--text-secondary)]" />
+                  <span>複製</span>
+                </span>
+                <span className="font-mono-meta text-[10px] text-[var(--text-muted)]">
+                  Ctrl+D
+                </span>
+              </button>
+
+              {contextMenu.targetNodeIds.length >= 2 && (
+                <>
+                  <div className="my-1 h-px bg-[var(--border-hairline)]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExportSelectionPng(contextMenu.targetNodeIds);
+                      setContextMenu(null);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
+                  >
+                    <Download size={14} strokeWidth={1.5} />
+                    <span>選択範囲をPNG書き出し</span>
+                  </button>
+                </>
+              )}
+
+              <div className="my-1 h-px bg-[var(--border-hairline)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteSelection(contextMenu.targetNodeIds, null);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center justify-between rounded-[6px] px-2 text-[12px] text-[var(--negative)] transition-colors hover:bg-red-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 size={14} strokeWidth={1.5} />
+                  <span>削除</span>
+                </span>
+                <span className="font-mono-meta text-[10px] opacity-70">Del</span>
+              </button>
+            </div>
+          )}
+
+          {contextMenu.kind === 'edge' && (
+            <div className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingEdgeId(contextMenu.edgeId);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-raised)]"
+              >
+                <Pencil size={14} strokeWidth={1.5} className="text-[var(--text-secondary)]" />
+                <span>ラベルを編集</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteSelection([], contextMenu.edgeId);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] text-[var(--negative)] transition-colors hover:bg-red-50"
+              >
+                <Trash2 size={14} strokeWidth={1.5} />
+                <span>矢印を削除</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

@@ -68,6 +68,26 @@ body,
   background: rgba(17, 24, 39, 0.28);
 }
 
+/* EDIT: Explicit pointer cursors for all interactive controls */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+select:not(:disabled),
+input[type="checkbox"]:not(:disabled),
+input[type="radio"]:not(:disabled),
+input[type="range"]:not(:disabled),
+input[type="color"]:not(:disabled),
+label:has(input[type="color"]),
+label:has(input[type="checkbox"]),
+a[href] {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled,
+input:disabled {
+  cursor: not-allowed;
+}
+
 /* ADD: Focus visibility for keyboard navigation */
 :focus-visible {
   outline: 2px solid var(--accent);
